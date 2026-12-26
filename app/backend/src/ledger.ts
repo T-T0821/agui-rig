@@ -7,7 +7,7 @@
 // 上限 (LIMITS_TABLE): pk = sub。管理者 (scripts/limits.ts) が monthlyLimitUsd と resetAt / resetBaseUsd を書く。
 //   /usage のたびに Lambda が利用者名と最新の料金を書く (管理者の一覧用)
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { BatchGetCommand, DynamoDBDocumentClient, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchGetCommand, DynamoDBDocumentClient, GetCommand, UpdateCommand, type UpdateCommandInput } from "@aws-sdk/lib-dynamodb";
 import type { TokenUsage } from "./pricing.ts";
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -142,10 +142,20 @@ export async function usageOf(sub: string, now = new Date()): Promise<Usage> {
   });
 }
 
-/** モデル呼び出し 1 回分の料金とトークン数を、今月と今日の項目に足す (ADD なので同時に呼ばれても数え漏れない) */
-export async function addUsage(sub: string, model: string, usage: TokenUsage, costUsd: number, now = new Date()): Promise<void> {
-  const table = env("USAGE_TABLE");
-  const { month, day } = ledgerKeys(now, offsetMinutes());
+/**
+ * モデル呼び出し 1 回分の料金とトークン数を、今月と今日の項目に足す更新 (UpdateCommand の入力)。
+ * ADD なので同時に呼ばれても数え漏れない。日の項目だけ 100 日の TTL を付ける。純粋な計算 (テスト用に分けてある)
+ */
+export function usageUpdates(
+  table: string,
+  sub: string,
+  model: string,
+  usage: TokenUsage,
+  costUsd: number,
+  now: Date,
+  offset: number,
+): { month: UpdateCommandInput; day: UpdateCommandInput } {
+  const { month, day } = ledgerKeys(now, offset);
   const expiresAt = Math.floor(now.getTime() / 1000) + 100 * 86_400;
   const values = {
     ":cost": costUsd,
@@ -158,24 +168,26 @@ export async function addUsage(sub: string, model: string, usage: TokenUsage, co
     ":model": model,
   };
   const add = "ADD costUsd :cost, inputTokens :in, outputTokens :out, cacheReadInputTokens :cr, cacheWriteInputTokens :cw, requests :one";
-  await Promise.all([
-    db.send(
-      new UpdateCommand({
-        TableName: table,
-        Key: { pk: sub, sk: month },
-        UpdateExpression: `${add} SET updatedAt = :now, lastModel = :model`,
-        ExpressionAttributeValues: values,
-      }),
-    ),
-    db.send(
-      new UpdateCommand({
-        TableName: table,
-        Key: { pk: sub, sk: day },
-        UpdateExpression: `${add} SET updatedAt = :now, lastModel = :model, expiresAt = :exp`,
-        ExpressionAttributeValues: { ...values, ":exp": expiresAt },
-      }),
-    ),
-  ]);
+  return {
+    month: {
+      TableName: table,
+      Key: { pk: sub, sk: month },
+      UpdateExpression: `${add} SET updatedAt = :now, lastModel = :model`,
+      ExpressionAttributeValues: values,
+    },
+    day: {
+      TableName: table,
+      Key: { pk: sub, sk: day },
+      UpdateExpression: `${add} SET updatedAt = :now, lastModel = :model, expiresAt = :exp`,
+      ExpressionAttributeValues: { ...values, ":exp": expiresAt },
+    },
+  };
+}
+
+/** モデル呼び出し 1 回分の料金とトークン数を、今月と今日の項目に足す (ADD なので同時に呼ばれても数え漏れない) */
+export async function addUsage(sub: string, model: string, usage: TokenUsage, costUsd: number, now = new Date()): Promise<void> {
+  const { month, day } = usageUpdates(env("USAGE_TABLE"), sub, model, usage, costUsd, now, offsetMinutes());
+  await Promise.all([db.send(new UpdateCommand(month)), db.send(new UpdateCommand(day))]);
 }
 
 /** sub・利用者名・最新の料金を上限テーブルに書く (管理者の一覧用)。上限とリセットには触らない。失敗しても応答は返す */

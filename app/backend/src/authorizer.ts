@@ -22,11 +22,22 @@ export function stageWildcard(methodArn: string): string {
 }
 
 export async function handler(event: APIGatewayTokenAuthorizerEvent): Promise<APIGatewayAuthorizerResult> {
+  return authorize(event, () => ({ issuer: env("OIDC_ISSUER"), audience: env("OIDC_CLIENT_ID") }));
+}
+
+/**
+ * オーソライザーの本体。`options` は検証の設定 (issuer・audience。テストでは鍵も) を返す関数で、
+ * 環境変数が足りないときの例外も「Unauthorized」として扱うように、検証の中で呼ぶ。
+ */
+export async function authorize(
+  event: APIGatewayTokenAuthorizerEvent,
+  options: () => Parameters<typeof verifyIdToken>[1],
+): Promise<APIGatewayAuthorizerResult> {
   const token = bearerToken(event.authorizationToken);
   if (!token) throw new Error("Unauthorized");
   let claims;
   try {
-    claims = await verifyIdToken(token, { issuer: env("OIDC_ISSUER"), audience: env("OIDC_CLIENT_ID") });
+    claims = await verifyIdToken(token, options());
   } catch (e) {
     console.warn("ID トークンを認めません", e instanceof Error ? e.message : e);
     // この文字列のときだけ API Gateway は 401 を返す (ほかは 500)
