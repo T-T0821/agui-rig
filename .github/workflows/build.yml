@@ -43,5 +43,14 @@ jobs:
         working-directory: app/desktop/src-tauri
         run: cargo clippy --locked -- -D warnings
 
+      # 配布物と同じ、開発モードで AWS を直接呼ぶ部分 (dev-aws 機能) を外した構成でもビルドできるか
+      - name: Clippy (dev-aws なし)
+        working-directory: app/desktop/src-tauri
+        run: cargo clippy --locked --no-default-features -- -D warnings
+
+      - name: Test
+        working-directory: app/desktop/src-tauri
+        run: cargo test --locked
+
       - name: Build app (no bundle)
         run: pnpm tauri build --no-bundle --debug

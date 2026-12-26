@@ -99,7 +99,7 @@ PC には AWS の認証情報も Langfuse のキーも置きません。画面 (
 本番運用相当にしている点:
 
 - **PC に AWS の認証情報なし**: アプリが持つのはログインの ID トークン (1 時間、自動更新) だけ。IAM ロールも STS も使わないので、PC から AWS の API は呼べない
-- **迂回できない利用上限**: LLM プロキシが呼ぶ前に台帳で上限を確かめ (達していれば 429)、Bedrock が返したトークン数 × 単価で料金を DynamoDB に足す。アプリを改造しても上限を越えて呼べない
+- **迂回できない利用上限**: LLM プロキシが呼ぶ前に台帳で上限を確かめ (達していれば 429、台帳を読めなければ既定で 503)、Bedrock が返したトークン数 × 単価で料金を DynamoDB に足す。アプリを改造しても上限を越えて呼べない
 - **呼べるモデルと出力の制限**: プロキシは `model_prices` に載っているモデルだけを呼び、出力トークンを `max_output_tokens` で切り詰める
 - **最小権限**: Bedrock と AgentCore の権限はプロキシの Lambda のロールだけが持つ。履歴・利用料金の Lambda はそれぞれのテーブルだけ
 - **利用者の分離**: 全ルートで同じ Lambda オーソライザーが ID トークンを検証し、検証済みの `sub` だけで履歴・料金・Code Interpreter のセッションを分ける
@@ -444,6 +444,11 @@ pnpm dev:cloud
 - `OAUTH_ISSUER` と `CHAT_API_URL` は `https://` 必須なので、模擬サーバー (`http://127.0.0.1`) には向けられません
 - モデルと Code Interpreter は必ずプロキシ経由です (`LLM_MODEL` や AWS の直接呼び出しは無視します)
 
+開発モードで AWS を直接呼ぶ部分 (`aws-config`、`aws-sdk-bedrock*`、`rig-bedrock`) は Cargo の機能 `dev-aws` に分けてあります。
+開発の手順を変えないように**既定で有効**で、`pnpm dev:aws` や `pnpm tauri dev` はそのまま動きます。
+配布するリリースビルドは AWS を直接呼ばないので、`--no-default-features` で外します (依存と配布物が小さくなり、使わない AWS SDK を同梱しません。下の「環境ごとにビルドする」)。
+`dev-aws` を外したビルドの開発モードでは、`LLM_MODEL` (と `CODE_INTERPRETER_ID=off`) だけが使えます。
+
 ### 本物の環境で動かす
 
 ```sh
@@ -610,6 +615,7 @@ Bedrock のモデル ID (`global.anthropic.claude-sonnet-5-5` など) は Langfu
 | --- | --- | --- |
 | 全員の既定の上限 | Terraform の `default_monthly_limit_usd` | 0 なら上限なし (既定) |
 | 警告を出す割合 | Terraform の `limit_warn_ratio` | 既定 0.8 (上限の 80% で画面に警告) |
+| 台帳を読めないときに通すか | Terraform の `usage_limit_fail_open` | 既定 `false` (`503` で断る)。下の「台帳を読めないとき」を参照 |
 | 個別の上限・手動リセット | 管理者が `pnpm limits` | 利用上限のテーブルに書く |
 
 ```sh
@@ -637,7 +643,10 @@ pnpm limits list
   - ヘッダーに「上限 $使用 / $上限」を出し、上限に近づくと警告、達すると赤い案内を出します
 - **限界**:
   - 料金は呼び出しが終わってから足すので、上限の直前に始めた 1 回の呼び出しの分 (最大 `max_output_tokens` の出力) だけ越えることがあります
-  - プロキシが DynamoDB を読めないときは、止めずに通します (ログに警告を出します)
+  - 同時に送った複数の呼び出しは、どれも上限の手前で確かめを通るので、その本数分だけ越えることがあります (呼ぶ前に見込みの額を確保する方式は、まだ入れていません)
+- **台帳を読めないとき (fail closed)**: プロキシが DynamoDB を読めないとき (障害・権限・設定の誤りなど) は、既定では `503` (`usage_limit_unavailable`) で断ります。上限を確かめられないまま通すと、上限を迂回できてしまうためです
+  - 障害の間も使い続けたいときは、Terraform の `usage_limit_fail_open = true` (Lambda の環境変数 `USAGE_LIMIT_FAIL_OPEN=true`) にします。この間は上限を守れません (ログに `usage_limit_check_failed` を出します)
+  - 上限に達していることが分かっているときは、`usage_limit_fail_open` でも断ります
 
 ### 本番は Collector 経由で、ID トークンで認証して送る
 
@@ -693,13 +702,16 @@ EKS 上の Langfuse は別のリポジトリで管理しています。Collector
 
 ```sh
 cp app/desktop/config/prod.example.json app/desktop/config/prod.json   # 値を本番用に書き換える
-APP_CONFIG=config/prod.json pnpm tauri build
+# -- の後は cargo に渡る。--no-default-features で開発モード専用の AWS SDK (dev-aws 機能) を外す
+APP_CONFIG=config/prod.json pnpm tauri build -- --no-default-features
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:APP_CONFIG="config/prod.json"; pnpm tauri build
+$env:APP_CONFIG="config/prod.json"; pnpm tauri build -- --no-default-features
 ```
+
+`--no-default-features` を付けなくても動きは同じです (リリースビルドでは開発モードが無いので、AWS を直接呼ぶことはありません)。付けると、使わない AWS SDK をビルドも同梱もしません。
 
 `APP_CONFIG` を指定しなければ、何も埋め込みません。
 
@@ -745,7 +757,7 @@ $env:APP_CONFIG="config/prod.json"; pnpm tauri build
 | `src/lib.rs` | 起動、ログイン / ログアウト、実行環境の組み立て |
 | `src/auth.rs` | OAuth (Authorization Code + PKCE、ループバック、リフレッシュ) |
 | `src/proxy.rs` | LLM プロキシを Rig のモデルとして使う (OpenAI 互換プロバイダー + ID トークン) |
-| `src/aws.rs` | 開発モード (`dev:aws`) だけの AWS SDK の設定 |
+| `src/aws.rs` | 開発モード (`dev:aws`) だけの AWS SDK の設定 (Cargo の機能 `dev-aws`。既定で有効、配布物では外す) |
 | `src/agent.rs` | Rig のツールループと AG-UI イベントへの変換 |
 | `src/tools/` | Code Interpreter (プロキシ経由 / 開発モードは直接) と stdio MCP |
 | `src/server.rs` | AG-UI エンドポイント (`POST /agent`、SSE) |

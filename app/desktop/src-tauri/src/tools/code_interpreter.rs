@@ -10,7 +10,9 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "dev-aws")]
 use aws_sdk_bedrockagentcore::Client;
+#[cfg(feature = "dev-aws")]
 use aws_sdk_bedrockagentcore::types::{
     CodeInterpreterStreamOutput, ProgrammingLanguage, ToolArguments, ToolName,
 };
@@ -23,7 +25,8 @@ pub const EXECUTE_CODE: &str = "code_interpreter_execute_code";
 pub const EXECUTE_COMMAND: &str = "code_interpreter_execute_command";
 
 enum Backend {
-    /// 開発モード: AgentCore を直接呼ぶ。identifier の既定は AWS マネージドの `aws.codeinterpreter.v1`
+    /// 開発モード: AgentCore を直接呼ぶ。identifier の既定は AWS マネージドの `aws.codeinterpreter.v1` (dev-aws 機能)
+    #[cfg(feature = "dev-aws")]
     Direct { client: Client, identifier: String },
     /// ログイン中: プロキシ経由 (`{CHAT_API_URL}/v1/code-interpreter`)
     Proxy { http: reqwest::Client, url: String, token: IdToken },
@@ -43,7 +46,8 @@ enum Call {
 }
 
 impl CodeInterpreter {
-    /// 開発モード: AgentCore を直接呼ぶ。
+    /// 開発モード: AgentCore を直接呼ぶ (dev-aws 機能)。
+    #[cfg(feature = "dev-aws")]
     pub fn direct(client: Client, identifier: String) -> Self {
         Self { backend: Backend::Direct { client, identifier }, sessions: Mutex::new(HashMap::new()) }
     }
@@ -100,6 +104,7 @@ impl CodeInterpreter {
             _ => return Err(format!("不明なツール: {name}")),
         };
         match &self.backend {
+            #[cfg(feature = "dev-aws")]
             Backend::Direct { client, identifier } => self.call_direct(client, identifier, thread_id, call).await,
             Backend::Proxy { http, url, token } => self.call_proxy(http, url, token, thread_id, call).await,
         }
@@ -135,8 +140,9 @@ impl CodeInterpreter {
         Ok(json!({ "isError": value["isError"], "output": value["output"], "result": value["result"] }).to_string())
     }
 
-    // ---- 直接 (開発モード) ----
+    // ---- 直接 (開発モード、dev-aws 機能) ----
 
+    #[cfg(feature = "dev-aws")]
     async fn call_direct(&self, client: &Client, identifier: &str, thread_id: &str, call: Call) -> Result<String, String> {
         let (tool, arguments) = match call {
             Call::Code { code, language } => {
@@ -161,6 +167,7 @@ impl CodeInterpreter {
         }
     }
 
+    #[cfg(feature = "dev-aws")]
     async fn session(&self, client: &Client, identifier: &str, thread_id: &str, renew: bool) -> Result<String, String> {
         let mut sessions = self.sessions.lock().await;
         if !renew && let Some(id) = sessions.get(thread_id) {
@@ -184,6 +191,7 @@ impl CodeInterpreter {
         let sessions: Vec<String> = self.sessions.lock().await.drain().map(|(_, v)| v).collect();
         for id in sessions {
             match &self.backend {
+                #[cfg(feature = "dev-aws")]
                 Backend::Direct { client, identifier } => {
                     let _ = client.stop_code_interpreter_session().code_interpreter_identifier(identifier).session_id(id).send().await;
                 }
@@ -195,6 +203,7 @@ impl CodeInterpreter {
     }
 }
 
+#[cfg(feature = "dev-aws")]
 async fn invoke(client: &Client, identifier: &str, session_id: &str, tool: ToolName, arguments: ToolArguments) -> Result<String, String> {
     let mut output = client
         .invoke_code_interpreter()
@@ -227,6 +236,7 @@ async fn invoke(client: &Client, identifier: &str, session_id: &str, tool: ToolN
 }
 
 /// AWS SDK のエラーを、原因までつなげた文字列にする (SdkError の表示は短すぎるため)。
+#[cfg(feature = "dev-aws")]
 fn aws_error(e: &(dyn std::error::Error + 'static)) -> String {
     let mut message = e.to_string();
     let mut source = e.source();

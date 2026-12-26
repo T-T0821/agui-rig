@@ -1,6 +1,7 @@
 mod agent;
 mod agui;
 mod auth;
+#[cfg(feature = "dev-aws")]
 mod aws;
 mod config;
 mod history;
@@ -12,6 +13,7 @@ mod tools;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+#[cfg(feature = "dev-aws")]
 use rig_bedrock::client::BedrockRuntime;
 use rig_core::DynModel;
 use rig_core::catalog::Catalog;
@@ -110,22 +112,53 @@ async fn build_runtime(state: &AppState, token: Option<IdToken>, user_id: Option
     if !state.dev_mode {
         return Err("ログインしていません".into());
     }
-    let config = aws::dev_sdk_config().await;
     // 動作確認用: LLM_MODEL (vendor/model 形式、例: anthropic/claude-sonnet-5-5) があれば
     // Bedrock ではなくそのプロバイダーを使う。API キーは ANTHROPIC_API_KEY などから読まれる
     let test_model = std::env::var("LLM_MODEL").ok().filter(|s| cfg!(debug_assertions) && !s.is_empty());
-    let model: DynModel<Completion> = match &test_model {
-        Some(reference) => Catalog::builtin()
-            .connect(reference.as_str())
-            .map_err(|e| format!("モデル {reference} に接続できません: {e}"))?,
-        None => BedrockRuntime::from(aws_sdk_bedrockruntime::Client::new(&config)).completion(model_id).into(),
-    };
     // LLM_MODEL を使うときは AWS の認証が無いことが多いので、CODE_INTERPRETER_ID を明示しない限り無効にする
     let ci_default = if test_model.is_some() { "off" } else { DEFAULT_CODE_INTERPRETER };
     let ci_id = ci_setting.unwrap_or_else(|| ci_default.into());
-    let code_interpreter = (ci_id != "off")
-        .then(|| Arc::new(CodeInterpreter::direct(aws_sdk_bedrockagentcore::Client::new(&config), ci_id)));
+    // AWS を直接呼ぶもの (LLM_MODEL が無ければ Bedrock のモデル、off でなければ Code Interpreter)
+    let bedrock_model = test_model.is_none().then_some(model_id);
+    let ci_id = (ci_id != "off").then_some(ci_id);
+    let (direct_model, code_interpreter) = dev_aws(bedrock_model, ci_id).await?;
+    let model: DynModel<Completion> = match (&test_model, direct_model) {
+        (Some(reference), _) => Catalog::builtin()
+            .connect(reference.as_str())
+            .map_err(|e| format!("モデル {reference} に接続できません: {e}"))?,
+        (None, Some(model)) => model,
+        (None, None) => return Err("開発モードのモデルを用意できません".into()),
+    };
     Ok(Arc::new(Runtime { model: ModelSource::Fixed(Arc::new(model)), tools: Tools { code_interpreter, mcp }, user_id: None, history: None }))
+}
+
+/// 開発モードで AWS を直接呼ぶ部品: Bedrock のモデルと Code Interpreter。
+type DevAwsParts = (Option<DynModel<Completion>>, Option<Arc<CodeInterpreter>>);
+
+/// 開発モードで AWS を直接呼ぶ部品 (開発者自身の AWS 認証)。`model_id` があれば Bedrock のモデル、
+/// `ci_id` があれば Code Interpreter を作る。どちらも無ければ AWS の設定は読まない。
+#[cfg(feature = "dev-aws")]
+async fn dev_aws(model_id: Option<String>, ci_id: Option<String>) -> Result<DevAwsParts, String> {
+    if model_id.is_none() && ci_id.is_none() {
+        return Ok((None, None));
+    }
+    let config = aws::dev_sdk_config().await;
+    let model: Option<DynModel<Completion>> =
+        model_id.map(|id| BedrockRuntime::from(aws_sdk_bedrockruntime::Client::new(&config)).completion(id).into());
+    let code_interpreter =
+        ci_id.map(|id| Arc::new(CodeInterpreter::direct(aws_sdk_bedrockagentcore::Client::new(&config), id)));
+    Ok((model, code_interpreter))
+}
+
+/// `dev-aws` 機能なしのビルド (配布物): AWS を直接呼べないので、LLM_MODEL だけが使える。
+#[cfg(not(feature = "dev-aws"))]
+async fn dev_aws(model_id: Option<String>, ci_id: Option<String>) -> Result<DevAwsParts, String> {
+    if model_id.is_none() && ci_id.is_none() {
+        return Ok((None, None));
+    }
+    Err("このビルドには開発モードで AWS を直接呼ぶ機能 (dev-aws) がありません。dev-aws 機能を有効にしてビルドするか、\
+         LLM_MODEL を設定して CODE_INTERPRETER_ID=off にしてください"
+        .into())
 }
 
 /// 実行環境を差し替える。古い Code Interpreter のセッションは止める。

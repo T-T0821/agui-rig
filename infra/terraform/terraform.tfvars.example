@@ -30,6 +30,8 @@ oidc_client_id = "your-client-id"
 # 個別の上限・手動リセットは リポジトリのルートで LIMITS_TABLE=$(terraform -chdir=infra/terraform output -raw limits_table_name) pnpm limits ...
 # default_monthly_limit_usd = 30
 # limit_warn_ratio          = 0.8
+# 利用上限を確かめられないとき (DynamoDB の障害など) に通すか。既定の false は 503 で断る (上限を迂回させない)
+# usage_limit_fail_open = false
 
 # プロキシの同時実行数の上限 (全利用者の合計、-1 で設定しない)
 # proxy_reserved_concurrency = 50
