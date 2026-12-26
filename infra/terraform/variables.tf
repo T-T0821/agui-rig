@@ -175,6 +175,12 @@ variable "limit_warn_ratio" {
   }
 }
 
+variable "usage_limit_fail_open" {
+  description = "LLM プロキシが利用上限を確かめられないとき (DynamoDB の障害など) に、モデルの呼び出しを通すか。既定の false では 503 (usage_limit_unavailable) で断り、上限を迂回させない。true にすると、障害の間は上限を守れない代わりに使い続けられる"
+  type        = bool
+  default     = false
+}
+
 # ---- API Gateway ----
 
 variable "api_throttle_rate" {

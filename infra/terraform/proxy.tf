@@ -70,9 +70,10 @@ resource "aws_lambda_function" "proxy" {
 
   environment {
     variables = merge(local.usage_env, {
-      MODEL_PRICES        = jsonencode(var.model_prices)
-      MAX_OUTPUT_TOKENS   = tostring(var.max_output_tokens)
-      CODE_INTERPRETER_ID = var.code_interpreter_id
+      MODEL_PRICES          = jsonencode(var.model_prices)
+      MAX_OUTPUT_TOKENS     = tostring(var.max_output_tokens)
+      CODE_INTERPRETER_ID   = var.code_interpreter_id
+      USAGE_LIMIT_FAIL_OPEN = tostring(var.usage_limit_fail_open)
     })
   }
 

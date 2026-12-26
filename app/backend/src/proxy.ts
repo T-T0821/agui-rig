@@ -8,7 +8,8 @@
 // 検証済みで、この Lambda は requestContext.authorizer.sub だけで利用者を分ける。サーバー側で守ること:
 //   - 呼べるモデル: MODEL_PRICES に載っているモデルだけ (料金が分からないモデルは上限を守れないため)
 //   - 出力トークンの上限: MAX_OUTPUT_TOKENS
-//   - 利用上限: 呼ぶ前に台帳 (ledger.ts) で確かめ、達していれば 429。呼んだ後に Bedrock が返したトークン数から料金を足す
+//   - 利用上限: 呼ぶ前に台帳 (ledger.ts) で確かめ、達していれば 429。呼んだ後に Bedrock が返したトークン数から料金を足す。
+//     台帳を読めないときは 503 で断る (USAGE_LIMIT_FAIL_OPEN=true のときだけ通す)
 //   - ログ: 呼び出しごとに利用者・モデル・トークン数・料金・所要時間を 1 行の JSON で CloudWatch Logs に出す (本文は出さない)
 // アプリが改造されていても、これらは迂回できない。
 //
@@ -28,7 +29,7 @@ import {
 import { BedrockRuntimeClient, ConverseCommand, ConverseStreamCommand } from "@aws-sdk/client-bedrock-runtime";
 import type { Context } from "aws-lambda";
 import { type Event, subOf } from "./http.ts";
-import { addUsage, usageOf } from "./ledger.ts";
+import { type Usage, addUsage, usageOf } from "./ledger.ts";
 import { BadRequest, type ChatRequest, StreamTranslator, completionOf, toConverse } from "./openai.ts";
 import { type TokenUsage, costOf, parsePriceTable } from "./pricing.ts";
 
@@ -78,6 +79,50 @@ function blockedMessage(limitUsd: number | null): string {
   return `今月の利用上限${limit}に達したため、新しいメッセージを送れません。上限は毎月 1 日に自動でリセットされます。急ぎの場合は管理者に上限の変更かリセットを依頼してください。`;
 }
 
+/** 利用上限を確かめられないときに通すか (`USAGE_LIMIT_FAIL_OPEN` が 1 / true / yes)。既定は通さない (fail closed) */
+export function usageLimitFailOpen(value = process.env.USAGE_LIMIT_FAIL_OPEN): boolean {
+  return ["1", "true", "yes"].includes((value ?? "").trim().toLowerCase());
+}
+
+export type LimitCheck = { ok: true } | { ok: false; status: number; message: string; type: string };
+
+/**
+ * モデルを呼ぶ前の利用上限の確認。上限に達していれば 429。
+ * 台帳を読めないとき (DynamoDB の障害・権限・設定の誤りなど) は、既定では 503 で断る
+ * (上限を迂回されないように)。`failOpen` (USAGE_LIMIT_FAIL_OPEN) なら警告をログに出して通す。
+ * `read` と `failOpen` はテスト用 (省略時は台帳と環境変数)。
+ */
+export async function checkUsageLimit(
+  sub: string,
+  model: string,
+  read: (sub: string) => Promise<Usage> = usageOf,
+  failOpen = usageLimitFailOpen(),
+): Promise<LimitCheck> {
+  let usage: Usage;
+  try {
+    usage = await read(sub);
+  } catch (e) {
+    if (failOpen) {
+      console.warn("利用上限を確かめられないため、そのまま通します (USAGE_LIMIT_FAIL_OPEN)", e);
+      log({ event: "usage_limit_check_failed", sub, model, failOpen: true, error: String(e) });
+      return { ok: true };
+    }
+    console.error("利用上限を確かめられないため、断ります", e);
+    log({ event: "chat_completion_rejected", sub, model, reason: "usage_limit_unavailable", error: String(e) });
+    return {
+      ok: false,
+      status: 503,
+      message: "利用上限を確かめられないため、いまはメッセージを送れません。しばらくしてからもう一度試してください。続くときは管理者に連絡してください。",
+      type: "usage_limit_unavailable",
+    };
+  }
+  if (usage.blocked) {
+    log({ event: "chat_completion_rejected", sub, model, reason: "usage_limit_exceeded", periodUsd: usage.periodUsd, limitUsd: usage.limitUsd });
+    return { ok: false, status: 429, message: blockedMessage(usage.limitUsd), type: "usage_limit_exceeded" };
+  }
+  return { ok: true };
+}
+
 /** 料金を台帳に足してログに出す。失敗しても応答はもう返しているので、ログだけ残す */
 async function settle(sub: string, model: string, usage: TokenUsage | undefined, fields: Record<string, unknown>): Promise<void> {
   const u = usage ?? { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheWriteInputTokens: 0 };
@@ -101,16 +146,9 @@ async function chatCompletions(event: Event, stream: Writable, sub: string): Pro
   }
   const input = toConverse(req, maxOutputTokens);
 
-  // 利用上限 (管理者が決める)。確かめられないとき (DynamoDB の障害など) は止めずに通す
-  try {
-    const usage = await usageOf(sub);
-    if (usage.blocked) {
-      log({ event: "chat_completion_rejected", sub, model, reason: "usage_limit_exceeded", periodUsd: usage.periodUsd, limitUsd: usage.limitUsd });
-      return sendError(stream, 429, blockedMessage(usage.limitUsd), "usage_limit_exceeded");
-    }
-  } catch (e) {
-    console.warn("利用上限を確かめられないため、そのまま通します", e);
-  }
+  // 利用上限 (管理者が決める)。確かめられないとき (DynamoDB の障害など) は既定で断る (USAGE_LIMIT_FAIL_OPEN で変えられる)
+  const limit = await checkUsageLimit(sub, model);
+  if (!limit.ok) return sendError(stream, limit.status, limit.message, limit.type);
 
   if (!req.stream) {
     const out = await bedrock.send(new ConverseCommand({ modelId: model, ...input }));
