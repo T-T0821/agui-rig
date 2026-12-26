@@ -444,6 +444,11 @@ pnpm dev:cloud
 - `OAUTH_ISSUER` と `CHAT_API_URL` は `https://` 必須なので、模擬サーバー (`http://127.0.0.1`) には向けられません
 - モデルと Code Interpreter は必ずプロキシ経由です (`LLM_MODEL` や AWS の直接呼び出しは無視します)
 
+開発モードで AWS を直接呼ぶ部分 (`aws-config`、`aws-sdk-bedrock*`、`rig-bedrock`) は Cargo の機能 `dev-aws` に分けてあります。
+開発の手順を変えないように**既定で有効**で、`pnpm dev:aws` や `pnpm tauri dev` はそのまま動きます。
+配布するリリースビルドは AWS を直接呼ばないので、`--no-default-features` で外します (依存と配布物が小さくなり、使わない AWS SDK を同梱しません。下の「環境ごとにビルドする」)。
+`dev-aws` を外したビルドの開発モードでは、`LLM_MODEL` (と `CODE_INTERPRETER_ID=off`) だけが使えます。
+
 ### 本物の環境で動かす
 
 ```sh
@@ -697,13 +702,16 @@ EKS 上の Langfuse は別のリポジトリで管理しています。Collector
 
 ```sh
 cp app/desktop/config/prod.example.json app/desktop/config/prod.json   # 値を本番用に書き換える
-APP_CONFIG=config/prod.json pnpm tauri build
+# -- の後は cargo に渡る。--no-default-features で開発モード専用の AWS SDK (dev-aws 機能) を外す
+APP_CONFIG=config/prod.json pnpm tauri build -- --no-default-features
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:APP_CONFIG="config/prod.json"; pnpm tauri build
+$env:APP_CONFIG="config/prod.json"; pnpm tauri build -- --no-default-features
 ```
+
+`--no-default-features` を付けなくても動きは同じです (リリースビルドでは開発モードが無いので、AWS を直接呼ぶことはありません)。付けると、使わない AWS SDK をビルドも同梱もしません。
 
 `APP_CONFIG` を指定しなければ、何も埋め込みません。
 
@@ -749,7 +757,7 @@ $env:APP_CONFIG="config/prod.json"; pnpm tauri build
 | `src/lib.rs` | 起動、ログイン / ログアウト、実行環境の組み立て |
 | `src/auth.rs` | OAuth (Authorization Code + PKCE、ループバック、リフレッシュ) |
 | `src/proxy.rs` | LLM プロキシを Rig のモデルとして使う (OpenAI 互換プロバイダー + ID トークン) |
-| `src/aws.rs` | 開発モード (`dev:aws`) だけの AWS SDK の設定 |
+| `src/aws.rs` | 開発モード (`dev:aws`) だけの AWS SDK の設定 (Cargo の機能 `dev-aws`。既定で有効、配布物では外す) |
 | `src/agent.rs` | Rig のツールループと AG-UI イベントへの変換 |
 | `src/tools/` | Code Interpreter (プロキシ経由 / 開発モードは直接) と stdio MCP |
 | `src/server.rs` | AG-UI エンドポイント (`POST /agent`、SSE) |

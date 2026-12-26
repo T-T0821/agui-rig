@@ -12,6 +12,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 serde_json = "1"
 
+[features]
+# dev-aws: 開発モード (`pnpm dev:aws`) で、開発者自身の AWS 認証で Bedrock と Code Interpreter を直接呼ぶ部分。
+# 開発の手順を変えないように既定で有効。ログインして使う配布物 (リリースビルド) は AWS を直接呼ばないので、
+# `--no-default-features` で外してビルドする (README の「環境ごとにビルドする」)
+default = ["dev-aws"]
+dev-aws = ["dep:rig-bedrock", "dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-sdk-bedrockagentcore"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
@@ -28,12 +35,12 @@ dirs = "7"
 
 # LLM (Rig。ログイン中はバックエンドの LLM プロキシを OpenAI 互換で呼ぶ。開発モードでは Bedrock を直接)
 rig-core = { version = "0.46", features = ["reqwest"] }
-rig-bedrock = "0.46"
+rig-bedrock = { version = "0.46", optional = true }
 
-# AWS (開発モードだけ: 開発者自身の認証で Bedrock と AgentCore Code Interpreter を直接呼ぶ)
-aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-bedrockruntime = "1"
-aws-sdk-bedrockagentcore = "1"
+# AWS (開発モードだけ: 開発者自身の認証で Bedrock と AgentCore Code Interpreter を直接呼ぶ。dev-aws 機能)
+aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-sdk-bedrockruntime = { version = "1", optional = true }
+aws-sdk-bedrockagentcore = { version = "1", optional = true }
 
 # stdio MCP クライアント
 rmcp = { version = "3", features = ["client", "transport-async-rw"] }
